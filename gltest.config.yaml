@@ -1,0 +1,9 @@
+networks:
+  studionet:
+    url: "https://studio.genlayer.com/api"
+    accounts:
+      - "${GENLAYER_PRIVATE_KEY}"
+  localnet:
+    url: "http://localhost:4000/api"
+    accounts:
+      - "${PRIVATE_KEY_1}"

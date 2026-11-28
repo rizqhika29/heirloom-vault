@@ -1,0 +1,3 @@
+[deployment]
+network = "studionet"
+contracts = ["heirloom_vault.py"]
