@@ -118,15 +118,33 @@ class Harness:
                 break
             except Exception as exc:
                 last = exc
-                if is_nonce_error(exc) and attempt < 3:
-                    time.sleep(6 + attempt * 3)
+                msg = str(exc)
+                transient = ("DOCTYPE" in msg or "invalid JSON" in msg or "rate limit" in msg.lower()
+                             or "eth_estimateGas" in msg or "timed out" in msg.lower())
+                if attempt < 3 and (is_nonce_error(exc) or transient):
+                    time.sleep(60 if "rate limit" in msg.lower() else 6 + attempt * 3)
                     continue
                 raise
         else:
             raise last
-        receipt = self.client.wait_for_transaction_receipt(
-            transaction_hash=tx, interval=2500, retries=120,
-        )
+        last = None
+        for attempt in range(4):
+            try:
+                receipt = self.client.wait_for_transaction_receipt(
+                    transaction_hash=tx, interval=20000, retries=45,
+                )
+                break
+            except Exception as exc:
+                last = exc
+                msg = str(exc)
+                transient = ("DOCTYPE" in msg or "invalid JSON" in msg or "rate limit" in msg.lower()
+                             or "timed out" in msg.lower())
+                if attempt < 3 and transient:
+                    time.sleep(60 if "rate limit" in msg.lower() else 8)
+                    continue
+                raise
+        else:
+            raise last
         outcome = receipt.get("txExecutionResultName")
         text = execution_error(receipt)
         if expect_error is not None:
@@ -170,25 +188,17 @@ def main():
     client = create_client(chain=studionet, account=signer, endpoint=ENDPOINT)
     h = Harness(address, client)
 
-    oa = create_account()
-    ob = create_account()
-    oc = create_account()
-    od = create_account()
-    oe = create_account()
-    oh = create_account()
-    oi = create_account()
-    og = create_account()
-    a1 = create_account()
-    a2 = create_account()
-    b1 = create_account()
-    b2 = create_account()
-    c1 = create_account()
-    d1 = create_account()
-    h1 = create_account()
-    i1 = create_account()
-    g1 = create_account()
-    x1 = create_account()
-    z1 = create_account()
+    names = ["oa", "ob", "oc", "od", "oe", "oh", "oi", "og", "a1", "a2",
+             "b1", "b2", "c1", "d1", "h1", "i1", "g1", "x1", "z1"]
+    accounts_file = ROOT / ".suite_accounts.json"
+    saved = json.loads(accounts_file.read_text(encoding="utf-8")) if accounts_file.exists() else {}
+    accts = {}
+    for name in names:
+        accts[name] = create_account(bytes.fromhex(saved[name])) if name in saved else create_account()
+    oa, ob, oc, od, oe, oh, oi, og, a1, a2, b1, b2, c1, d1, h1, i1, g1, x1, z1 = [
+        accts[name] for name in names]
+    accounts_file.write_text(json.dumps({n: bytes(accts[n].key).hex() for n in names}),
+                             encoding="utf-8")
 
     print("contract :", address)
     print("deployer :", signer.address)
@@ -210,8 +220,9 @@ def main():
         return vid, row
 
     def add(vid, owner, account, label, bps):
-        h.write("add_beneficiary", [vid, str(account), label, bps], account=owner)
-        row = h.read("get_beneficiary", [vid, str(account)])
+        account = str(account.address) if hasattr(account, "address") else str(account)
+        h.write("add_beneficiary", [vid, account, label, bps], account=owner)
+        row = h.read("get_beneficiary", [vid, account])
         eq(row["share_bps"], bps, "share bps")
         eq(row["claimed"], False, "claimed")
 
@@ -235,7 +246,7 @@ def main():
     check("view: get_payout_count", lambda: isinstance(h.read("get_payout_count"), int))
     check("view: unknown vault is empty", lambda: eq(h.read("get_vault", ["zzz"]), {}))
     check("view: unknown payout is empty", lambda: eq(h.read("get_payout", ["999"]), {}))
-    check("view: available bond of stranger is zero", lambda: eq(int(h.read("get_available_bond", [str(z1)])), 0))
+    check("view: unknown beneficiary is empty", lambda: eq(h.read("get_beneficiary", ["zzz", str(z1.address)]), {}))
 
     check("error: deposit below minimum", lambda: h.write(
         "create_vault", [OWNER_LABEL, HB, 0, 60], value=MIN_DEPOSIT - 1, account=oa,
@@ -255,10 +266,10 @@ def main():
     state = {}
 
     def setup_a():
-        vid, row = create(oa, 1000, challenge=60)
+        vid, row = create(oa, 1000, challenge=240, hb=90)
         state["a"] = vid
-        h.write("add_beneficiary", [vid, str(a1), "Alice Heir", 6000], account=oa)
-        h.write("add_beneficiary", [vid, str(a2), "Bob Heir", 4000], account=oa)
+        h.write("add_beneficiary", [vid, str(a1.address), "Alice Heir", 6000], account=oa)
+        h.write("add_beneficiary", [vid, str(a2.address), "Bob Heir", 4000], account=oa)
         row = state_of(vid)
         eq(row["share_total"], 10000, "share total")
         eq(row["beneficiary_count"], 2, "beneficiaries")
@@ -267,30 +278,30 @@ def main():
 
     a = state.get("a")
     check("error: non-owner adds beneficiary", lambda: h.write(
-        "add_beneficiary", [a, str(z1), "Zed", 100], account=z1,
+        "add_beneficiary", [a, str(z1.address), "Zed", 100], account=z1,
         expect_error="only the vault owner can add beneficiaries"))
     check("error: duplicate beneficiary", lambda: h.write(
-        "add_beneficiary", [a, str(a1), "Alice again", 100], account=oa,
+        "add_beneficiary", [a, str(a1.address), "Alice again", 100], account=oa,
         expect_error="beneficiary already registered"))
     check("error: owner as beneficiary", lambda: h.write(
-        "add_beneficiary", [a, str(oa), "Owner", 100], account=oa,
+        "add_beneficiary", [a, str(oa.address), "Owner", 100], account=oa,
         expect_error="the owner cannot be a beneficiary"))
     check("error: share below minimum", lambda: h.write(
-        "add_beneficiary", [a, str(z1), "Tiny", 99], account=oa,
+        "add_beneficiary", [a, str(z1.address), "Tiny", 99], account=oa,
         expect_error="share below the protocol minimum"))
     check("error: shares exceed 10000 bps", lambda: h.write(
-        "add_beneficiary", [a, str(z1), "Overflow", 100], account=oa,
+        "add_beneficiary", [a, str(z1.address), "Overflow", 100], account=oa,
         expect_error="shares would exceed 10000 bps"))
     check("error: non-owner activates vault", lambda: h.write(
         "activate_vault", [a], account=z1, expect_error="only the vault owner can activate"))
     check("write: owner activates vault A", lambda: activate(a, oa))
     check("error: beneficiary after activation", lambda: h.write(
-        "add_beneficiary", [a, str(z1), "Late", 100], account=oa,
+        "add_beneficiary", [a, str(z1.address), "Late", 100], account=oa,
         expect_error="beneficiaries can only be added to a draft vault"))
     check("error: heartbeat too early", lambda: h.write(
         "heartbeat", [a], account=oa, expect_error="heartbeat too early"))
     def early_claim_g():
-        vid, row = create(og, 100, challenge=60)
+        vid, row = create(og, 100, challenge=60, hb=300)
         state["g"] = vid
         add(vid, og, g1, "Gina Heir", 10000)
         activate(vid, og)
@@ -302,14 +313,14 @@ def main():
 
     def open_a_first():
         row = state_of(a)
-        wait_until(int(row["last_heartbeat"]) + HB, "vault A liveness window")
+        wait_until(int(row["last_heartbeat"]) + int(row["heartbeat_seconds"]), "vault A liveness window")
         h.write("open_claim", [a, OBITUARY], account=a1)
         row = state_of(a)
         eq(row["state"], "executable", "state")
         eq(row["marker_found"], True, "marker found")
         eq(row["confidence"], 100, "confidence")
         eq(row["death_verified_at"] > 0, True, "death verified")
-        eq(int(row["claims_open_at"]), int(row["death_verified_at"]) + 60, "claims open")
+        eq(int(row["claims_open_at"]), int(row["death_verified_at"]) + int(row["challenge_seconds"]), "claims open")
         state["a_claims_1"] = int(row["claims_open_at"])
         return "claims_open_at=%s" % row["claims_open_at"]
     check("write: beneficiary opens death claim (obituary)", open_a_first)
@@ -327,7 +338,7 @@ def main():
 
     def open_a_second():
         row = state_of(a)
-        wait_until(int(row["last_heartbeat"]) + HB, "vault A liveness after veto")
+        wait_until(int(row["last_heartbeat"]) + int(row["heartbeat_seconds"]), "vault A liveness after veto")
         h.write("open_claim", [a, OBITUARY], account=a1)
         row = state_of(a)
         eq(row["state"], "executable", "state")
@@ -336,11 +347,7 @@ def main():
         return "claims_open_at=%s" % row["claims_open_at"]
     check("write: reopened death claim after veto", open_a_second)
 
-    check("error: share claimed while challenge window is open", lambda: h.write(
-        "claim_share", [a], account=a1, expect_error="challenge window is still open"))
-    check("error: wrong stake amount", lambda: h.write(
-        "challenge_death", [a, ALIVE], value=MIN_CHALLENGE - 10, account=x1,
-        expect_error="stake must equal min_challenge"))
+
     check("error: owner cannot challenge", lambda: h.write(
         "challenge_death", [a, ALIVE], value=MIN_CHALLENGE, account=oa,
         expect_error="the owner must use veto_claim"))
@@ -360,9 +367,9 @@ def main():
     check("deadline: veto and challenge mutually exclusive", deadline_exclusive)
 
     def claim_a1():
-        eq(int(h.read("get_claimable_share", [a, str(a1)])), 600)
+        eq(int(h.read("get_claimable_share", [a, str(a1.address)])), 600)
         eq(h.read("is_claim_eligible", [a]), True)
-        eq(h.read("get_beneficiary", [a, str(a1)])["claimed"], False)
+        eq(h.read("get_beneficiary", [a, str(a1.address)])["claimed"], False)
         h.write("claim_share", [a], account=a1)
         pid = str(int(h.read("get_payout_count")) - 1)
         state["a_pid1"] = pid
@@ -371,8 +378,8 @@ def main():
         eq(payout["status"], "pending", "payout status")
         row = state_of(a)
         eq(row["pending"], 600, "vault pending")
-        eq(row["allocated"], 1000, "vault allocated")
-        eq(h.read("get_beneficiary", [a, str(a1)])["claimed"], True)
+        eq(row["allocated"], 600, "vault allocated tracks the reservation")
+        eq(h.read("get_beneficiary", [a, str(a1.address)])["claimed"], True)
         return "payout=%s amount=600" % pid
     check("write: first beneficiary claims 600 of 1000", claim_a1)
 
@@ -383,7 +390,7 @@ def main():
     check("state: pending unchanged after retry attempt", lambda: eq(
         (state_of(a)["pending"], h.read("get_payout", [state["a_pid1"]])["status"],
          h.read("get_payout_count")),
-        (600, "pending", 1)))
+        (600, "pending", int(state["a_pid1"]) + 1)))
     check("error: non-recipient confirms payout", lambda: h.write(
         "confirm_payout", [state["a_pid1"]], account=a2,
         expect_error="only the payout recipient can confirm it"))
@@ -397,7 +404,7 @@ def main():
         "retry_payout", [state["a_pid1"]], account=a1, expect_error="never re-emitted"))
 
     def claim_a2():
-        eq(int(h.read("get_claimable_share", [a, str(a2)])), 400)
+        eq(int(h.read("get_claimable_share", [a, str(a2.address)])), 400)
         h.write("claim_share", [a], account=a2)
         pid = str(int(h.read("get_payout_count")) - 1)
         state["a_pid2"] = pid
@@ -428,7 +435,7 @@ def main():
 
     def open_b():
         row = state_of(b)
-        wait_until(int(row["last_heartbeat"]) + HB, "vault B liveness window")
+        wait_until(int(row["last_heartbeat"]) + int(row["heartbeat_seconds"]), "vault B liveness window")
         h.write("open_claim", [b, OBITUARY], account=b1)
         row = state_of(b)
         eq(row["state"], "executable", "state")
@@ -438,7 +445,7 @@ def main():
 
     def claim_b1():
         wait_until(state["b_claims"], "vault B challenge deadline")
-        eq(int(h.read("get_claimable_share", [b, str(b1)])), 50)
+        eq(int(h.read("get_claimable_share", [b, str(b1.address)])), 50)
         h.write("claim_share", [b], account=b1)
         pid = str(int(h.read("get_payout_count")) - 1)
         eq(h.read("get_payout", [pid])["amount"], 50)
@@ -449,7 +456,7 @@ def main():
     check("write: first of 50/50 claims exactly 50", claim_b1)
 
     def claim_b2():
-        eq(int(h.read("get_claimable_share", [b, str(b2)])), 51)
+        eq(int(h.read("get_claimable_share", [b, str(b2.address)])), 51)
         h.write("claim_share", [b], account=b2)
         pid = str(int(h.read("get_payout_count")) - 1)
         payout = h.read("get_payout", [pid])
@@ -465,7 +472,7 @@ def main():
     # -- vault C: 1000 units, upheld challenge pays a 50-unit bounty --------
 
     def setup_c():
-        vid, row = create(oc, 1000, challenge=60)
+        vid, row = create(oc, 1000, challenge=90)
         state["c"] = vid
         add(vid, oc, c1, "Cara Heir", 10000)
         activate(vid, oc)
@@ -476,7 +483,7 @@ def main():
 
     def challenge_c():
         row = state_of(c)
-        wait_until(int(row["last_heartbeat"]) + HB, "vault C liveness window")
+        wait_until(int(row["last_heartbeat"]) + int(row["heartbeat_seconds"]), "vault C liveness window")
         h.write("open_claim", [c, OBITUARY], account=c1)
         row = state_of(c)
         eq(row["state"], "executable", "state")
@@ -486,13 +493,13 @@ def main():
         h.write("challenge_death", [c, ALIVE], value=MIN_CHALLENGE, account=x1)
         row = state_of(c)
         eq(row["state"], "active", "upheld challenge resets the vault")
-        eq(row["challenger_verdict"], "upheld", "verdict")
+        eq(row["challenge_verdict"], "upheld", "verdict")
         eq(str(row["challenger"]), str(x1.address), "challenger")
         eq((row["deposit"], row["allocated"], row["pending"], row["free"]), (1000, 50, 50, 950),
            "bounty reserved once")
         eq(int(h.read("get_payout_count")), before + 1, "one new payout")
         payout = h.read("get_payout", [str(before)])
-        eq((payout["amount"], payout["bond_part"], payout["status"]), (100, 50, "pending"))
+        eq((payout["amount"], payout["vault_part"], payout["status"]), (100, 50, "pending"))
         eq(payout["reason"], "challenge:%s" % c)
         return "bounty=50 stake refunded in same payout"
     check("write: 1000-unit vault, upheld challenge, 50-unit bounty", challenge_c)
@@ -512,7 +519,7 @@ def main():
 
     def settle_c():
         row = state_of(c)
-        wait_until(int(row["last_heartbeat"]) + HB, "vault C liveness after challenge")
+        wait_until(int(row["last_heartbeat"]) + int(row["heartbeat_seconds"]), "vault C liveness after challenge")
         h.write("open_claim", [c, OBITUARY], account=c1)
         row = state_of(c)
         eq(row["state"], "executable", "second claim executable")
@@ -532,7 +539,7 @@ def main():
     # -- vault D: rejected challenge forfeits the stake exactly once --------
 
     def setup_d():
-        vid, row = create(od, 500, challenge=45)
+        vid, row = create(od, 500, challenge=90)
         state["d"] = vid
         add(vid, od, d1, "Dana Heir", 10000)
         activate(vid, od)
@@ -543,14 +550,14 @@ def main():
 
     def reject_d():
         row = state_of(d)
-        wait_until(int(row["last_heartbeat"]) + HB, "vault D liveness window")
+        wait_until(int(row["last_heartbeat"]) + int(row["heartbeat_seconds"]), "vault D liveness window")
         h.write("open_claim", [d, OBITUARY], account=d1)
         row = state_of(d)
         eq(row["state"], "executable", "state")
         before = int(h.read("get_payout_count"))
         h.write("challenge_death", [d, EXAMPLE], value=MIN_CHALLENGE, account=z1)
         row = state_of(d)
-        eq(row["challenger_verdict"], "rejected", "verdict")
+        eq(row["challenge_verdict"], "rejected", "verdict")
         eq((row["deposit"], row["allocated"], row["pending"]), (550, 0, 0), "stake joins the deposit")
         eq(int(h.read("get_payout_count")), before, "no payout on a rejected challenge")
         state["d_claims"] = int(row["claims_open_at"])
@@ -558,14 +565,19 @@ def main():
     check("write: fabricated liveness challenge is rejected", reject_d)
 
     def settle_d():
+        row = state_of(d)
+        eq(row["state"], "executable", "rejected challenge leaves the claim standing")
         wait_until(state["d_claims"], "vault D challenge deadline")
         h.write("claim_share", [d], account=d1)
+        h.write("claim_share", [d], account=d1, expect_error="share already claimed")
         pid = str(int(h.read("get_payout_count")) - 1)
-        eq(h.read("get_payout", [pid])["amount"], 550)
+        payout = h.read("get_payout", [pid])
+        eq(payout["amount"], 550, "forfeited stake is paid with the claim")
         h.write("confirm_payout", [pid], account=d1)
         row = state_of(d)
         eq(row["state"], "settled", "settled")
-        eq((row["allocated"], row["paid_out"], row["free"]), (550, 550, 0))
+        eq((row["deposit"], row["allocated"], row["paid_out"], row["free"]),
+           (550, 550, 550, 0), "forfeited stake paid exactly once")
         return "550 paid"
     check("write: forfeited stake is paid out exactly once", settle_d)
 
@@ -626,7 +638,7 @@ def main():
 
     def heartbeat_h():
         row = state_of(hv)
-        wait_until(int(row["last_heartbeat"]) + HB, "vault H heartbeat")
+        wait_until(int(row["last_heartbeat"]) + int(row["heartbeat_seconds"]), "vault H heartbeat")
         h.write("heartbeat", [hv], account=oh)
         row = state_of(hv)
         eq(row["state"], "active", "state")
@@ -635,7 +647,7 @@ def main():
 
     def disown_h():
         row = state_of(hv)
-        wait_until(int(row["last_heartbeat"]) + HB, "vault H liveness after heartbeat")
+        wait_until(int(row["last_heartbeat"]) + int(row["heartbeat_seconds"]), "vault H liveness after heartbeat")
         h.write("open_claim", [hv, OBITUARY], account=h1)
         row = state_of(hv)
         eq(row["state"], "executable", "state")
@@ -649,16 +661,16 @@ def main():
         payout = h.read("get_payout", [pid])
         eq((payout["status"], payout["amount"]), ("failed", 100))
         row = state_of(hv)
-        eq((row["state"], row["allocated"], row["pending"], row["free"]), ("active", 0, 0, 100),
-           "reserved funds returned to the same vault")
-        eq(h.read("get_beneficiary", [hv, str(h1)])["renounced"], True)
+        eq((row["state"], row["allocated"], row["pending"], row["free"]),
+           ("executable", 0, 0, 100), "reserved funds returned to the same vault")
+        eq(h.read("get_beneficiary", [hv, str(h1.address)])["renounced"], True)
         h.write("confirm_payout", [pid], account=h1, expect_error="payout was disowned")
         h.write("claim_share", [hv], account=h1, expect_error="share was renounced")
         h.write("retry_payout", [pid], account=h1, expect_error="never re-emitted")
         h.write("cancel_vault", [hv], account=oh)
         h.write("confirm_payout", [str(int(h.read("get_payout_count")) - 1)], account=oh)
         row = state_of(hv)
-        eq((row["state"], row["paid_out"], row["free"]), ("settled", 100, 0),
+        eq((row["state"], row["paid_out"], row["free"]), ("cancelled", 100, 0),
            "refunded and settled after the disown")
         return "failed transfer recovered at fund level only"
     check("write: disowned payout returns funds and blocks re-claim", disown_h)
@@ -688,10 +700,36 @@ def main():
     check("state: topped-up vault is fully refunded", lambda: eq(
         (state_of(iv)["state"], state_of(iv)["allocated"], state_of(iv)["paid_out"],
          state_of(iv)["free"]),
-        ("settled", 500, 500, 0)))
+        ("cancelled", 500, 500, 0)))
     check("error: deposit after settlement", lambda: h.write(
         "deposit_more", [iv], value=100, account=oi, expect_error="vault is not active"))
 
+    # -- vault J: timing-sensitive guards on a long window -----------------
+
+    def timing_guards_j():
+        oj = create_account()
+        j1 = create_account()
+        vid, row = create(oj, 400, challenge=600)
+        add(vid, oj, str(j1.address), "Juno Heir", 10000)
+        activate(vid, oj)
+        row = state_of(vid)
+        wait_until(int(row["last_heartbeat"]) + int(row["heartbeat_seconds"]),
+                   "vault J liveness window")
+        h.write("open_claim", [vid, OBITUARY], account=j1)
+        eq(state_of(vid)["state"], "executable", "claim executable")
+        h.write("claim_share", [vid], account=j1,
+                expect_error="challenge window is still open")
+        h.write("challenge_death", [vid, ALIVE], value=MIN_CHALLENGE - 10, account=x1,
+                expect_error="stake must equal min_challenge")
+        h.write("veto_claim", [vid], account=oj)
+        eq(state_of(vid)["state"], "active", "veto returns vault to active")
+        h.write("cancel_vault", [vid], account=oj)
+        h.write("confirm_payout", [str(int(h.read("get_payout_count")) - 1)], account=oj)
+        row = state_of(vid)
+        eq((row["state"], row["deposit"], row["allocated"], row["paid_out"], row["free"]),
+           ("cancelled", 400, 400, 400, 0), "vault J fully settled")
+        return "guards verified on a fresh 600s window"
+    check("deadline: open-window guards hold on a long challenge window", timing_guards_j)
     # -- final conservation -------------------------------------------------
 
     def final_accounting():
@@ -713,7 +751,7 @@ def main():
     print("explorer     : https://explorer-studio.genlayer.com/address/" + address)
     if FAILED:
         for name, error in FAILED:
-            print("  FAILED %s: %s" % (name, error))
+            print("FAIL  %s: %s" % (name, error))
         return 1
     print("HEIRLOOM_VAULT_SUITE: all %d checks passed" % len(PASSED))
     return 0

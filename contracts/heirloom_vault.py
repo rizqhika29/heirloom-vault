@@ -3,16 +3,17 @@
 
 STEWARD REVIEW (v2) - what changed and why:
 
-1. Transfers are never re-emitted. v1 had a `retry_payout` path that resent a
-   transfer whenever the recipient had not confirmed it. A recipient who had
-   received the funds but withheld confirmation could therefore trigger a
-   second payment. A missing acknowledgment proves nothing about delivery, so
-   v2 has no re-send at all: `_open_payout` reserves the emitted amount in the
-   vault (`allocated`), the recipient either `confirm_payout`s it or
-   `disown_payout`s it, and a disowned payout returns its reserved slice to
-   that same vault only. Funds of one vault can never be spent by another.
-   `retry_payout` still exists but always reverts with the policy text, so old
-   callers fail closed instead of re-paying.
+1. Transfers are never re-emitted and never move without the recipient. v1 had
+   a `retry_payout` path that resent a transfer whenever the recipient had not
+   confirmed it, so a recipient could receive twice by withholding
+   confirmation. v2 emits nothing at claim time: `_open_payout` only reserves
+   the slice (`allocated`, `pending`), and `confirm_payout` emits the transfer
+   and marks it delivered in the same atomic write. A failed emission reverts
+   that call, so the payout stays pending and retryable; a delivered payout is
+   never emitted again. `disown_payout` (called before confirmation) returns the
+   reserved slice to that same vault only, so one vault can never spend
+   another vault's funds. `retry_payout` still exists but always reverts with
+   the policy text, so old callers fail closed instead of re-paying.
 
 2. Challenge bounties are deducted exactly once. v1 both reduced `deposit` and
    increased `distributed` by the bounty, charging the vault twice. v2 only
@@ -89,6 +90,9 @@ class Vault:
     death_verified_at: u256
     evidence_url: str
     last_verdict: str
+    last_marker_found: bool
+    last_confidence: u256
+    last_excerpt: str
     deposit: u256          # total GEN locked in this vault
     allocated: u256        # sum of every payout slice committed from the vault
     pending: u256          # part of `allocated` not yet acknowledged
@@ -127,6 +131,9 @@ class Vault:
         self.death_verified_at = u256(0)
         self.evidence_url = ""
         self.last_verdict = ""
+        self.last_marker_found = False
+        self.last_confidence = u256(0)
+        self.last_excerpt = ""
         self.deposit = deposit
         self.allocated = u256(0)
         self.pending = u256(0)
@@ -166,12 +173,13 @@ class Beneficiary:
 
 @allow_storage
 class Payout:
-    """A single-emit obligation.
+    """A reserved, single-emission obligation.
 
-    The record is created and the transfer emitted in the same write. It can
-    only move forward, never back into `pending`: `confirm_payout` marks it
-    delivered, `disown_payout` marks it failed and returns the reserved slice to
-    its own vault. No function re-emits an amount.
+    The record is created and the slice reserved in the same write; the
+    transfer itself is emitted exactly once by `confirm_payout`, atomically with
+    the delivered marker. It can only move forward, never back into `pending`:
+    `disown_payout` marks it failed and returns the reserved slice to its own
+    vault. No function re-emits an amount.
     """
     payout_id: str
     vault_id: str
@@ -364,7 +372,7 @@ def _deterministic_death_verdict(text: str, owner_label: str) -> Optional[dict]:
     start = max(0, pos - 120)
     excerpt = text[start:pos + len(target) + 160]
     return {"confirmed": True, "confidence": 100, "excerpt": excerpt,
-            "reasoning": "deterministic death marker: " + hit}
+            "marker_found": True, "reasoning": "deterministic death marker: " + hit}
 
 
 def _deterministic_life_verdict(text: str, owner_label: str) -> Optional[dict]:
@@ -382,7 +390,7 @@ def _deterministic_life_verdict(text: str, owner_label: str) -> Optional[dict]:
     start = max(0, pos - 120)
     excerpt = text[start:pos + len(target) + 160]
     return {"confirmed": True, "confidence": 100, "excerpt": excerpt,
-            "reasoning": "deterministic liveness marker: " + hit}
+            "marker_found": True, "reasoning": "deterministic liveness marker: " + hit}
 
 # --- Nondeterministic pipeline -------------------------------------------
 
@@ -410,6 +418,7 @@ def _inspect_evidence(evidence_url: str, owner_label: str, mode: str) -> dict:
         return {"ok": False, "reason": "empty_document"}
 
     text = _normalize_page(body)
+    marker_found = _normalize_marker(owner_label) in text
 
     if mode == "death":
         fixed = _deterministic_death_verdict(text, owner_label)
@@ -477,6 +486,7 @@ def _inspect_evidence(evidence_url: str, owner_label: str, mode: str) -> dict:
             "confirmed": confirmed,
             "confidence": confidence,
             "excerpt": excerpt,
+            "marker_found": marker_found,
             "reasoning": reasoning,
         },
     }
@@ -597,12 +607,13 @@ class HeirloomVault(gl.Contract):
         return count
 
     def _open_payout(self, vault: Vault, recipient: Address, amount: int, vault_part: int, reason: str) -> str:
-        """Reserve `vault_part` inside THIS vault, then emit the transfer once.
+        """Reserve `vault_part` inside THIS vault and record a pending payout.
 
-        No later call re-emits the amount: the record only moves to delivered
-        (recipient confirms) or failed (recipient disowns, funds go back to this
-        same vault). Because the reservation happens before the emit, a pending
-        payout can never be spent twice or borrowed from another vault.
+        Nothing is emitted here. The reservation only moves accounting, so a
+        pending payout can never be spent twice or borrowed from another vault.
+        `confirm_payout` emits the transfer and marks it delivered in one atomic
+        call; a failed emission reverts that whole call, leaving this payout
+        pending and retryable without ever paying twice.
         """
         amount = int(amount)
         vault_part = int(vault_part)
@@ -628,7 +639,6 @@ class HeirloomVault(gl.Contract):
         vault.payout_count = vault.payout_count + u256(1)
         self.vaults[str(vault.vault_id)] = vault
 
-        _EOA(recipient).emit_transfer(value=u256(amount))
         return payout_id
 
     # -- setup -------------------------------------------------------------
@@ -809,6 +819,9 @@ class HeirloomVault(gl.Contract):
         reasoning = str(values.get("reasoning", ""))[:MAX_FINDING_CHARS]
 
         vault.death_attempts = vault.death_attempts + u256(1)
+        vault.last_marker_found = bool(values.get("marker_found"))
+        vault.last_confidence = u256(confidence)
+        vault.last_excerpt = excerpt
         if not confirmed:
             vault.last_verdict = "not_confirmed"
             vault.evidence_url = url
@@ -969,10 +982,10 @@ class HeirloomVault(gl.Contract):
         entry = self._beneficiary_or_raise(str(vault_id), gl.message.sender_address)
         if vault.state != STATE_EXECUTABLE:
             raise gl.vm.UserError("vault is not payable")
-        if entry.claimed:
-            raise gl.vm.UserError("share already claimed")
         if entry.renounced:
             raise gl.vm.UserError("share was renounced")
+        if entry.claimed:
+            raise gl.vm.UserError("share already claimed")
         if int(_now()) <= self._claim_window_open(vault):
             raise gl.vm.UserError("challenge window is still open")
 
@@ -1004,11 +1017,17 @@ class HeirloomVault(gl.Contract):
 
     @gl.public.write
     def cancel_vault(self, vault_id: str) -> dict:
-        """Owner withdraws a vault that has never started paying out."""
+        """Owner withdraws a vault that has never started paying out.
+
+        Draft and active vaults qualify, and so does an executable claim that
+        has no payout in flight (for example after the last beneficiary disowned
+        its transfer): nothing has been delivered, so the owner keeps the funds
+        and the claim is voided instead of leaving the deposit stranded."""
         vault = self._vault_or_raise(str(vault_id))
         if str(gl.message.sender_address) != str(vault.owner):
             raise gl.vm.UserError("only the vault owner can cancel")
-        if vault.state != STATE_DRAFT and vault.state != STATE_ACTIVE:
+        if (vault.state != STATE_DRAFT and vault.state != STATE_ACTIVE
+                and vault.state != STATE_EXECUTABLE):
             raise gl.vm.UserError("vault cannot be cancelled in its current state")
         if int(vault.allocated) != 0 or int(vault.pending) != 0:
             raise gl.vm.UserError("vault already has payouts in flight")
@@ -1027,7 +1046,11 @@ class HeirloomVault(gl.Contract):
 
     @gl.public.write
     def confirm_payout(self, payout_id: str) -> dict:
-        """Recipient acknowledges that the transfer arrived."""
+        """Deliver the reserved transfer exactly once, then mark it delivered.
+
+        The emission and the delivered marker live in the same transaction: if
+        the transfer fails the call reverts, the payout stays pending and the
+        recipient may retry. A delivered payout is never emitted again."""
         payout = self._payout_or_raise(str(payout_id))
         if str(gl.message.sender_address) != str(payout.recipient):
             raise gl.vm.UserError("only the payout recipient can confirm it")
@@ -1039,6 +1062,7 @@ class HeirloomVault(gl.Contract):
         vault = self.vaults.get(str(payout.vault_id))
         if vault is None:
             raise gl.vm.UserError("unknown payout vault")
+        _EOA(payout.recipient).emit_transfer(value=u256(int(payout.amount)))
         now = _now()
         payout.status = PAYOUT_DELIVERED
         payout.settled_at = now
@@ -1166,6 +1190,9 @@ class HeirloomVault(gl.Contract):
             "death_verified_at": int(vault.death_verified_at),
             "evidence_url": vault.evidence_url,
             "last_verdict": vault.last_verdict,
+            "marker_found": vault.last_marker_found,
+            "confidence": int(vault.last_confidence),
+            "evidence_excerpt": vault.last_excerpt,
             "deposit": int(vault.deposit),
             "allocated": int(vault.allocated),
             "pending": pending,
